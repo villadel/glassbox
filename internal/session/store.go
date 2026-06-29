@@ -47,10 +47,52 @@ type Data struct {
 	SimRequestJSON  string `json:"sim_request_json"`  // JSON sent to glassbox-sim
 	SimResponseJSON string `json:"sim_response_json"` // JSON received from glassbox-sim
 
+	// Build artifact discovery (Issue: session persistence for build artifact discovery)
+	// WasmPath is the path to the WASM binary used in this session.
+	WasmPath string `json:"wasm_path,omitempty"`
+	// WasmHash is the SHA-256 hex digest of the WASM binary at session-save time.
+	WasmHash string `json:"wasm_hash,omitempty"`
+	// ArtifactsValidated records whether the build artifacts were verified
+	// before this session was saved.
+	ArtifactsValidated bool `json:"artifacts_validated,omitempty"`
+
+	// Protocol conflict resolution (Issue: session persistence for protocol conflict resolution)
+	// ProtocolHandlerPath is the glassbox:// handler path recorded when the
+	// session was saved, so a resumed session can detect stale registrations.
+	ProtocolHandlerPath string `json:"protocol_handler_path,omitempty"`
+	// ProtocolConflictDetected records whether a handler conflict was active
+	// when the session was created.
+	ProtocolConflictDetected bool `json:"protocol_conflict_detected,omitempty"`
+
+	// Health & readiness (Issue: session persistence for health and readiness)
+	// RPCHealthStatus is the last known health status of the RPC endpoint.
+	RPCHealthStatus string `json:"rpc_health_status,omitempty"`
+	// RPCHealthCheckedAt records when the RPC health was last verified.
+	RPCHealthCheckedAt time.Time `json:"rpc_health_checked_at,omitempty"`
+
+	// Source discovery & fallback (Issue: session persistence for source discovery and fallback)
+	// SourceDiscoveryPath is the resolved contract source directory used in
+	// this session (auto-detected or supplied via --contract-source).
+	SourceDiscoveryPath string `json:"source_discovery_path,omitempty"`
+	// SourceAliasMap is the JSON-serialised alias map supplied via
+	// --source-alias, persisted so the session can be replayed identically.
+	SourceAliasMap string `json:"source_alias_map,omitempty"`
+	// SourceDiscoveryValidated records whether source discovery was verified
+	// before this session was saved.
+	SourceDiscoveryValidated bool `json:"source_discovery_validated,omitempty"`
+
 	// Metadata
-	ErstVersion   string `json:"GLASSBOX_version"`
+	ErstVersion    string `json:"GLASSBOX_version"`
 	EnvFingerprint string `json:"env_fingerprint,omitempty"`
-	SchemaVersion int    `json:"schema_version"`
+	SchemaVersion  int    `json:"schema_version"`
+}
+
+// boolToInt converts a bool to an integer for SQLite storage (0/1).
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // Store manages session persistence in SQLite
@@ -114,9 +156,19 @@ func (s *Store) initSchema() error {
 		sim_response_json TEXT,
 		env_fingerprint TEXT,
 		GLASSBOX_version TEXT,
-		schema_version INTEGER NOT NULL
+		schema_version INTEGER NOT NULL,
+		wasm_path TEXT,
+		wasm_hash TEXT,
+		artifacts_validated INTEGER NOT NULL DEFAULT 0,
+		protocol_handler_path TEXT,
+		protocol_conflict_detected INTEGER NOT NULL DEFAULT 0,
+		rpc_health_status TEXT,
+		rpc_health_checked_at TIMESTAMP,
+		source_discovery_path TEXT,
+		source_alias_map TEXT,
+		source_discovery_validated INTEGER NOT NULL DEFAULT 0
 	);
-	
+
 	CREATE INDEX IF NOT EXISTS idx_last_access ON sessions(last_access_at);
 	CREATE INDEX IF NOT EXISTS idx_tx_hash ON sessions(tx_hash);
 	`
@@ -131,13 +183,23 @@ func (s *Store) initSchema() error {
 		return fmt.Errorf("failed to create session name index: %w", err)
 	}
 
-	hasPinnedEndpoint, err := s.columnExists("sessions", "pinned_endpoint")
-	if err != nil {
-		return err
+	// Migrate existing tables with new columns added in this revision.
+	migrations := []struct{ col, def string }{
+		{"pinned_endpoint", "TEXT"},
+		{"wasm_path", "TEXT"},
+		{"wasm_hash", "TEXT"},
+		{"artifacts_validated", "INTEGER NOT NULL DEFAULT 0"},
+		{"protocol_handler_path", "TEXT"},
+		{"protocol_conflict_detected", "INTEGER NOT NULL DEFAULT 0"},
+		{"rpc_health_status", "TEXT"},
+		{"rpc_health_checked_at", "TIMESTAMP"},
+		{"source_discovery_path", "TEXT"},
+		{"source_alias_map", "TEXT"},
+		{"source_discovery_validated", "INTEGER NOT NULL DEFAULT 0"},
 	}
-	if !hasPinnedEndpoint {
-		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN pinned_endpoint TEXT`); err != nil {
-			return fmt.Errorf("failed to migrate sessions schema: %w", err)
+	for _, m := range migrations {
+		if err := s.ensureColumn("sessions", m.col, m.def); err != nil {
+			return err
 		}
 	}
 
@@ -189,8 +251,12 @@ func (s *Store) Save(ctx context.Context, data *Data) error {
 	INSERT INTO sessions (
 		id, name, created_at, last_access_at, status, network, horizon_url, tx_hash,
 		envelope_xdr, result_xdr, result_meta_xdr,
-		sim_request_json, sim_response_json, GLASSBOX_version, schema_version
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		sim_request_json, sim_response_json, GLASSBOX_version, schema_version,
+		wasm_path, wasm_hash, artifacts_validated,
+		protocol_handler_path, protocol_conflict_detected,
+		rpc_health_status, rpc_health_checked_at,
+		source_discovery_path, source_alias_map, source_discovery_validated
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(id) DO UPDATE SET
 		name = excluded.name,
 		last_access_at = excluded.last_access_at,
@@ -206,14 +272,33 @@ func (s *Store) Save(ctx context.Context, data *Data) error {
 		sim_response_json = excluded.sim_response_json,
 		env_fingerprint = excluded.env_fingerprint,
 		GLASSBOX_version = excluded.GLASSBOX_version,
-		schema_version = excluded.schema_version
+		schema_version = excluded.schema_version,
+		wasm_path = excluded.wasm_path,
+		wasm_hash = excluded.wasm_hash,
+		artifacts_validated = excluded.artifacts_validated,
+		protocol_handler_path = excluded.protocol_handler_path,
+		protocol_conflict_detected = excluded.protocol_conflict_detected,
+		rpc_health_status = excluded.rpc_health_status,
+		rpc_health_checked_at = excluded.rpc_health_checked_at,
+		source_discovery_path = excluded.source_discovery_path,
+		source_alias_map = excluded.source_alias_map,
+		source_discovery_validated = excluded.source_discovery_validated
 	`
+
+	rpcCheckedAt := sql.NullString{}
+	if !data.RPCHealthCheckedAt.IsZero() {
+		rpcCheckedAt = sql.NullString{String: data.RPCHealthCheckedAt.UTC().Format(time.RFC3339), Valid: true}
+	}
 
 	_, err := s.db.ExecContext(ctx, query,
 		data.ID, data.Name, data.CreatedAt, data.LastAccessAt, data.Status,
 		data.Network, data.HorizonURL, data.TxHash,
 		data.EnvelopeXdr, data.ResultXdr, data.ResultMetaXdr,
-		data.SimRequestJSON, data.SimResponseJSON, data.EnvFingerprint, data.ErstVersion, data.SchemaVersion,
+		data.SimRequestJSON, data.SimResponseJSON, data.ErstVersion, data.SchemaVersion,
+		data.WasmPath, data.WasmHash, boolToInt(data.ArtifactsValidated),
+		data.ProtocolHandlerPath, boolToInt(data.ProtocolConflictDetected),
+		data.RPCHealthStatus, rpcCheckedAt,
+		data.SourceDiscoveryPath, data.SourceAliasMap, boolToInt(data.SourceDiscoveryValidated),
 	)
 
 	if err != nil {
@@ -229,25 +314,33 @@ func (s *Store) Load(ctx context.Context, sessionID string) (*Data, error) {
 	query := `
 	SELECT id, name, created_at, last_access_at, status, network, horizon_url, tx_hash,
 	       envelope_xdr, result_xdr, result_meta_xdr,
-	       sim_request_json, sim_response_json, env_fingerprint, GLASSBOX_version, schema_version
+	       sim_request_json, sim_response_json, env_fingerprint, GLASSBOX_version, schema_version,
+	       wasm_path, wasm_hash, artifacts_validated,
+	       protocol_handler_path, protocol_conflict_detected,
+	       rpc_health_status, rpc_health_checked_at,
+	       source_discovery_path, source_alias_map, source_discovery_validated
 	FROM sessions
 	WHERE id = ?
 	`
 
 	var data Data
 	var createdAt, lastAccessAt string
-	var pinnedEndpoint sql.NullString
-
 	var envFP sql.NullString
+	var wasmPath, wasmHash, protocolHandlerPath sql.NullString
+	var artifactsValidated, protocolConflictDetected, sourceDiscoveryValidated int
+	var rpcHealthStatus, rpcHealthCheckedAt sql.NullString
+	var sourceDiscoveryPath, sourceAliasMap sql.NullString
+
 	err := s.db.QueryRowContext(ctx, query, sessionID).Scan(
 		&data.ID, &data.Name, &createdAt, &lastAccessAt, &data.Status,
 		&data.Network, &data.HorizonURL, &data.TxHash,
 		&data.EnvelopeXdr, &data.ResultXdr, &data.ResultMetaXdr,
 		&data.SimRequestJSON, &data.SimResponseJSON, &envFP, &data.ErstVersion, &data.SchemaVersion,
+		&wasmPath, &wasmHash, &artifactsValidated,
+		&protocolHandlerPath, &protocolConflictDetected,
+		&rpcHealthStatus, &rpcHealthCheckedAt,
+		&sourceDiscoveryPath, &sourceAliasMap, &sourceDiscoveryValidated,
 	)
-	if envFP.Valid {
-		data.EnvFingerprint = envFP.String
-	}
 
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("session not found: %s", sessionID)
@@ -255,6 +348,36 @@ func (s *Store) Load(ctx context.Context, sessionID string) (*Data, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to load session: %w", err)
 	}
+
+	if envFP.Valid {
+		data.EnvFingerprint = envFP.String
+	}
+	if wasmPath.Valid {
+		data.WasmPath = wasmPath.String
+	}
+	if wasmHash.Valid {
+		data.WasmHash = wasmHash.String
+	}
+	data.ArtifactsValidated = artifactsValidated != 0
+	if protocolHandlerPath.Valid {
+		data.ProtocolHandlerPath = protocolHandlerPath.String
+	}
+	data.ProtocolConflictDetected = protocolConflictDetected != 0
+	if rpcHealthStatus.Valid {
+		data.RPCHealthStatus = rpcHealthStatus.String
+	}
+	if rpcHealthCheckedAt.Valid && rpcHealthCheckedAt.String != "" {
+		if t, parseErr := time.Parse(time.RFC3339, rpcHealthCheckedAt.String); parseErr == nil {
+			data.RPCHealthCheckedAt = t
+		}
+	}
+	if sourceDiscoveryPath.Valid {
+		data.SourceDiscoveryPath = sourceDiscoveryPath.String
+	}
+	if sourceAliasMap.Valid {
+		data.SourceAliasMap = sourceAliasMap.String
+	}
+	data.SourceDiscoveryValidated = sourceDiscoveryValidated != 0
 
 	// Parse timestamps
 	if data.CreatedAt, err = time.Parse(time.RFC3339, createdAt); err != nil {
@@ -296,7 +419,11 @@ func (s *Store) List(ctx context.Context, limit int) ([]*Data, error) {
 	query := `
 	SELECT id, name, created_at, last_access_at, status, network, horizon_url, tx_hash,
 	       envelope_xdr, result_xdr, result_meta_xdr,
-	       sim_request_json, sim_response_json, env_fingerprint, GLASSBOX_version, schema_version
+	       sim_request_json, sim_response_json, env_fingerprint, GLASSBOX_version, schema_version,
+	       wasm_path, wasm_hash, artifacts_validated,
+	       protocol_handler_path, protocol_conflict_detected,
+	       rpc_health_status, rpc_health_checked_at,
+	       source_discovery_path, source_alias_map, source_discovery_validated
 	FROM sessions
 	ORDER BY last_access_at DESC
 	LIMIT ?
@@ -312,21 +439,55 @@ func (s *Store) List(ctx context.Context, limit int) ([]*Data, error) {
 	for rows.Next() {
 		var data Data
 		var createdAt, lastAccessAt string
-		var pinnedEndpoint sql.NullString
+		var envFP sql.NullString
+		var wasmPath, wasmHash, protocolHandlerPath sql.NullString
+		var artifactsValidated, protocolConflictDetected, sourceDiscoveryValidated int
+		var rpcHealthStatus, rpcHealthCheckedAt sql.NullString
+		var sourceDiscoveryPath, sourceAliasMap sql.NullString
 
-		envFP := sql.NullString{}
 		scanErr := rows.Scan(
 			&data.ID, &data.Name, &createdAt, &lastAccessAt, &data.Status,
 			&data.Network, &data.HorizonURL, &data.TxHash,
 			&data.EnvelopeXdr, &data.ResultXdr, &data.ResultMetaXdr,
 			&data.SimRequestJSON, &data.SimResponseJSON, &envFP, &data.ErstVersion, &data.SchemaVersion,
+			&wasmPath, &wasmHash, &artifactsValidated,
+			&protocolHandlerPath, &protocolConflictDetected,
+			&rpcHealthStatus, &rpcHealthCheckedAt,
+			&sourceDiscoveryPath, &sourceAliasMap, &sourceDiscoveryValidated,
 		)
 		if scanErr != nil {
 			return nil, fmt.Errorf("failed to scan session: %w", scanErr)
 		}
+
 		if envFP.Valid {
 			data.EnvFingerprint = envFP.String
 		}
+		if wasmPath.Valid {
+			data.WasmPath = wasmPath.String
+		}
+		if wasmHash.Valid {
+			data.WasmHash = wasmHash.String
+		}
+		data.ArtifactsValidated = artifactsValidated != 0
+		if protocolHandlerPath.Valid {
+			data.ProtocolHandlerPath = protocolHandlerPath.String
+		}
+		data.ProtocolConflictDetected = protocolConflictDetected != 0
+		if rpcHealthStatus.Valid {
+			data.RPCHealthStatus = rpcHealthStatus.String
+		}
+		if rpcHealthCheckedAt.Valid && rpcHealthCheckedAt.String != "" {
+			if t, parseErr := time.Parse(time.RFC3339, rpcHealthCheckedAt.String); parseErr == nil {
+				data.RPCHealthCheckedAt = t
+			}
+		}
+		if sourceDiscoveryPath.Valid {
+			data.SourceDiscoveryPath = sourceDiscoveryPath.String
+		}
+		if sourceAliasMap.Valid {
+			data.SourceAliasMap = sourceAliasMap.String
+		}
+		data.SourceDiscoveryValidated = sourceDiscoveryValidated != 0
 
 		// Parse timestamps
 		if data.CreatedAt, scanErr = time.Parse(time.RFC3339, createdAt); scanErr != nil {
@@ -618,6 +779,88 @@ func ValidateIntegrity(data *Data) *IntegrityReport {
 			Description: "simulation request is present but envelope XDR is missing",
 			Hint:        "The session is partially saved. Re-run 'glassbox debug <tx-hash>' to capture the full session state.",
 		})
+	}
+
+	// ── Issue 1: Build artifact discovery ────────────────────────────────────
+	// When a WASM path is recorded, verify the binary still exists at that path.
+	if data.WasmPath != "" {
+		if _, statErr := os.Stat(data.WasmPath); os.IsNotExist(statErr) {
+			report.Issues = append(report.Issues, IntegrityIssue{
+				Field:       "WasmPath",
+				Description: fmt.Sprintf("recorded WASM binary no longer exists at %q", data.WasmPath),
+				Hint:        "Rebuild the contract with 'cargo build --release --target wasm32-unknown-unknown' and re-run 'glassbox debug' to update the session.",
+			})
+		} else if data.WasmHash == "" {
+			report.Issues = append(report.Issues, IntegrityIssue{
+				Field:       "WasmHash",
+				Description: "WASM path is recorded but no hash was stored — artifact integrity cannot be verified",
+				Hint:        "Re-save the session after re-running 'glassbox debug' so that the WASM hash is captured.",
+			})
+		}
+	}
+
+	// ── Issue 2: Protocol conflict resolution ────────────────────────────────
+	// A saved conflict flag must be accompanied by a handler path so the user
+	// can act on it when the session is resumed.
+	if data.ProtocolConflictDetected && data.ProtocolHandlerPath == "" {
+		report.Issues = append(report.Issues, IntegrityIssue{
+			Field:       "ProtocolHandlerPath",
+			Description: "protocol conflict was detected at session-save time but the conflicting handler path was not recorded",
+			Hint:        "Run 'glassbox protocol:diagnose' to identify the conflicting handler, then 'glassbox protocol:repair' to resolve it.",
+		})
+	}
+
+	// ── Issue 3: Health & readiness ──────────────────────────────────────────
+	// When an RPC health status is stored, it must be a recognised value.
+	if data.RPCHealthStatus != "" {
+		validHealthStatuses := map[string]bool{
+			"healthy": true, "degraded": true, "unhealthy": true,
+			"starting": true, "unknown": true,
+		}
+		if !validHealthStatuses[data.RPCHealthStatus] {
+			report.Issues = append(report.Issues, IntegrityIssue{
+				Field:       "RPCHealthStatus",
+				Description: fmt.Sprintf("unrecognised RPC health status %q stored in session", data.RPCHealthStatus),
+				Hint:        "Run 'glassbox doctor' to refresh the RPC health check, then re-save the session.",
+			})
+		}
+	}
+	// An RPCHealthCheckedAt in the future indicates clock skew or data corruption.
+	if !data.RPCHealthCheckedAt.IsZero() && data.RPCHealthCheckedAt.After(time.Now().Add(time.Minute)) {
+		report.Issues = append(report.Issues, IntegrityIssue{
+			Field:       "RPCHealthCheckedAt",
+			Description: "rpc_health_checked_at is in the future — clock skew or data corruption suspected",
+			Hint:        "Verify your system clock and re-save the session to reset the health timestamp.",
+		})
+	}
+
+	// ── Issue 4: Source discovery & fallback ─────────────────────────────────
+	// When a source discovery path is recorded, ensure the directory still exists.
+	if data.SourceDiscoveryPath != "" {
+		if info, statErr := os.Stat(data.SourceDiscoveryPath); os.IsNotExist(statErr) {
+			report.Issues = append(report.Issues, IntegrityIssue{
+				Field:       "SourceDiscoveryPath",
+				Description: fmt.Sprintf("recorded source directory no longer exists at %q", data.SourceDiscoveryPath),
+				Hint:        "Provide a valid source directory with --contract-source when re-running 'glassbox debug'.",
+			})
+		} else if statErr == nil && !info.IsDir() {
+			report.Issues = append(report.Issues, IntegrityIssue{
+				Field:       "SourceDiscoveryPath",
+				Description: fmt.Sprintf("recorded source path %q is not a directory", data.SourceDiscoveryPath),
+				Hint:        "The --contract-source path must point to a directory, not a file. Re-run 'glassbox debug' with the correct path.",
+			})
+		}
+	}
+	// When a source alias map is stored, validate it is parseable JSON.
+	if data.SourceAliasMap != "" {
+		var aliasCheck map[string]string
+		if err := json.Unmarshal([]byte(data.SourceAliasMap), &aliasCheck); err != nil {
+			report.Issues = append(report.Issues, IntegrityIssue{
+				Field:       "SourceAliasMap",
+				Description: "stored source alias map is not valid JSON",
+				Hint:        "The --source-alias file must be a flat JSON object. Re-run 'glassbox debug' with a valid --source-alias file.",
+			})
+		}
 	}
 
 	report.OK = len(report.Issues) == 0

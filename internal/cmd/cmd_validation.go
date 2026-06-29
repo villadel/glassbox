@@ -4,7 +4,10 @@
 package cmd
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -223,4 +226,20 @@ func validateAuditSignArgs(payload, payloadFile, provider string) error {
 		}
 	}
 	return nil
+}
+
+// hashFile computes the SHA-256 hex digest of the file at path.
+// It is used to fingerprint WASM build artifacts at session-save time so a
+// resumed session can detect whether the binary has changed on disk.
+func hashFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("hashFile: open %q: %w", path, err)
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", fmt.Errorf("hashFile: read %q: %w", path, err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

@@ -1297,6 +1297,26 @@ Local WASM Replay Mode:
 			SimResponseJSON: string(simRespJSON),
 			ErstVersion:     version.Version,
 			SchemaVersion:   session.SchemaVersion,
+			// Build artifact discovery
+			WasmPath:           wasmPath,
+			ArtifactsValidated: wasmPath != "",
+			// Source discovery & fallback
+			SourceDiscoveryPath:      contractSourceFlag,
+			SourceDiscoveryValidated: contractSourceFlag != "",
+		}
+
+		// Capture WASM hash when a local binary is used.
+		if wasmPath != "" {
+			if h, hashErr := hashFile(wasmPath); hashErr == nil {
+				sessionData.WasmHash = h
+			}
+		}
+
+		// Capture source alias map JSON if provided.
+		if sourceAliasFlag != "" {
+			if raw, readErr := os.ReadFile(sourceAliasFlag); readErr == nil {
+				sessionData.SourceAliasMap = string(raw)
+			}
 		}
 		SetCurrentSession(sessionData)
 		fmt.Printf("\nSession created: %s\n", sessionData.ID)

@@ -1,10 +1,21 @@
 # --- Compiled binaries/libraries ---
 /erst
+/glassbox
 *.exe
 /simulator/target/
 node_modules/
 dist/
 bin/
+
+# --- Test snapshots & generated test data ---
+**/__snapshots__/
+**/*.snap
+tests/gen/
+internal/simulator/regression_tests/*.json
+!internal/simulator/regression_tests/README.md
+internal/session/testdata/
+*.test.db
+*.sessions.db
 
 # --- OS/System Files ---
 .DS_Store

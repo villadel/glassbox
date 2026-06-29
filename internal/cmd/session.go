@@ -248,6 +248,54 @@ Use 'Glassbox session list' to see available session IDs and names.`,
 			fmt.Printf("  Size: %d bytes\n", len(data.EnvelopeXdr))
 		}
 
+		// ── Build artifact info ───────────────────────────────────────────────
+		if data.WasmPath != "" {
+			fmt.Printf("\nBuild Artifact:\n")
+			fmt.Printf("  WASM path: %s\n", data.WasmPath)
+			if data.WasmHash != "" {
+				fmt.Printf("  WASM hash: %s\n", data.WasmHash)
+			}
+			if data.ArtifactsValidated {
+				fmt.Printf("  Artifacts validated: yes\n")
+			} else {
+				fmt.Fprintf(os.Stderr, "  Warning: build artifacts were not validated when this session was saved.\n")
+			}
+		}
+
+		// ── Protocol handler info ─────────────────────────────────────────────
+		if data.ProtocolConflictDetected {
+			fmt.Fprintf(os.Stderr,
+				"\nWarning: a protocol handler conflict was recorded when this session was saved.\n"+
+					"  Conflicting handler: %s\n"+
+					"  Run 'glassbox protocol:diagnose' to check the current state.\n"+
+					"  Run 'glassbox protocol:repair' to resolve the conflict.\n",
+				data.ProtocolHandlerPath)
+		}
+
+		// ── RPC health info ───────────────────────────────────────────────────
+		if data.RPCHealthStatus != "" {
+			fmt.Printf("\nRPC Health (at save time):\n")
+			fmt.Printf("  Status: %s\n", data.RPCHealthStatus)
+			if !data.RPCHealthCheckedAt.IsZero() {
+				fmt.Printf("  Checked at: %s\n", data.RPCHealthCheckedAt.Format(time.RFC3339))
+			}
+			if data.RPCHealthStatus != "healthy" {
+				fmt.Fprintf(os.Stderr,
+					"  Warning: RPC endpoint was not fully healthy when this session was saved (%s).\n"+
+						"  Run 'glassbox doctor' to check the current RPC status.\n",
+					data.RPCHealthStatus)
+			}
+		}
+
+		// ── Source discovery info ─────────────────────────────────────────────
+		if data.SourceDiscoveryPath != "" {
+			fmt.Printf("\nSource Discovery:\n")
+			fmt.Printf("  Path: %s\n", data.SourceDiscoveryPath)
+			if data.SourceDiscoveryValidated {
+				fmt.Printf("  Validated: yes\n")
+			}
+		}
+
 		// Show simulation results if available
 		if data.SimResponseJSON != "" {
 			resp, simErr := data.ToSimulationResponse()
